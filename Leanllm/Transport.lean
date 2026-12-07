@@ -60,6 +60,7 @@ def apiKeyEnvVars (provider : Provider) (model : Model) : List String :=
 def findConfiguredApiKey? (cfg : ModelConfig) : IO (Option String) := do
   if let some key := cfg.apiKey then
     if !key.isEmpty then return some key
+  if !cfg.allowAmbientCredentials then return none
   let (envVars, envFile?) := apiKeyEnvVarsAndFile cfg.provider cfg.model
   for var in envVars do
     if let some val ← IO.getEnv var then
@@ -84,15 +85,86 @@ def resolveApiKey (cfg : ModelConfig) : ExceptT LLMError IO String := do
     let varsStr := String.intercalate " or " (apiKeyEnvVars cfg.provider cfg.model)
     throw (.auth .missingApiKey s!"Missing API key: set ModelConfig.apiKey or environment variable {varsStr}")
 
+/-- Ensure an explicitly supplied `ResolvedAuth` is fresh (refreshing expiring OAuth credentials
+    and invoking `cfg.onTokenRefreshed` when rotated, and resolving empty Code Assist `projectId`). -/
+def ensureFreshAuth (cfg : ModelConfig) (auth : ResolvedAuth) (session : Option Session := none) :
+    ExceptT LLMError IO ResolvedAuth := do
+  let now ← liftM Auth.nowMs
+  match auth with
+  | .openaiOAuth creds =>
+    if creds.needsRefresh now 300000 then
+      let fresh ← Auth.OpenAI.refreshCredentials creds session cfg.onTokenRefreshed
+      return .openaiOAuth fresh
+    return auth
+  | .claudeOAuth creds =>
+    if creds.needsRefresh now 300000 then
+      let fresh ← Auth.Claude.refreshCredentials creds session cfg.onTokenRefreshed
+      return .claudeOAuth fresh
+    return auth
+  | .geminiOAuth creds proj =>
+    let didRefresh := creds.needsRefresh now 60000
+    let fresh ← if didRefresh then
+        let (cid, secret) ← liftM (Auth.Other.resolveGeminiClientCreds creds)
+        Auth.Other.refreshGoogleOAuth cid secret creds session none false
+      else
+        pure creds
+    let endpoint := cfg.baseUrl.getD Auth.Other.codeAssistEndpoint
+    let resolvedProj ← if !proj.trimAscii.toString.isEmpty then
+        pure proj
+      else match fresh.projectId.filter (!·.isEmpty) with
+        | some p => pure p
+        | none   => Auth.Other.resolveCodeAssistProject endpoint fresh.accessToken "IDE_UNSPECIFIED" session fresh.email
+    let finalCreds := { fresh with projectId := some resolvedProj }
+    let finalAuth := ResolvedAuth.geminiOAuth finalCreds resolvedProj
+    if didRefresh then
+      if let some cb := cfg.onTokenRefreshed then
+        liftM (cb finalAuth)
+    return finalAuth
+  | .antigravityOAuth creds proj =>
+    let didRefresh := creds.needsRefresh now 60000
+    let fresh ← if didRefresh then
+        let (cid, secret) ← liftM (Auth.Other.resolveAntigravityClientCreds creds)
+        Auth.Other.refreshGoogleOAuth cid secret creds session none true
+      else
+        pure creds
+    let endpoint := cfg.baseUrl.getD Auth.Other.antigravityEndpoint
+    let resolvedProj ← if !proj.trimAscii.toString.isEmpty then
+        pure proj
+      else match fresh.projectId.filter (!·.isEmpty) with
+        | some p => pure p
+        | none   => Auth.Other.resolveCodeAssistProject endpoint fresh.accessToken "ANTIGRAVITY" session fresh.email
+    let finalCreds := { fresh with projectId := some resolvedProj }
+    let finalAuth := ResolvedAuth.antigravityOAuth finalCreds resolvedProj
+    if didRefresh then
+      if let some cb := cfg.onTokenRefreshed then
+        liftM (cb finalAuth)
+    return finalAuth
+  | _ => return auth
+
 /-- Resolve the concrete `ResolvedAuth` for a `ModelConfig` (API key, subscription OAuth, or bearer token). -/
 def resolveAuth (cfg : ModelConfig) (session : Option Session := none) :
     ExceptT LLMError IO ResolvedAuth := do
+  if !cfg.allowAmbientCredentials then
+    match cfg.auth with
+    | .bearer tok =>
+      if tok.trimAscii.toString.isEmpty then
+        throw (.auth .missingApiKey "Missing explicit tenant bearer token (allowAmbientCredentials = false)")
+      return .bearer tok
+    | .apiKey (some k) =>
+      if k.trimAscii.toString.isEmpty then
+        throw (.auth .missingApiKey "Missing explicit tenant API key (allowAmbientCredentials = false)")
+      return .apiKey k
+    | _ =>
+      if let some k := cfg.apiKey then
+        if !k.trimAscii.toString.isEmpty then
+          return .apiKey k
+      throw (.auth .missingApiKey "Ambient host credentials disabled (allowAmbientCredentials = false); supply an explicit tenant credential")
   match cfg.provider with
   | .copilot =>
     let tok ← Auth.Other.exchangeCopilotBearerToken session
     return .copilotBearer tok
   | .antigravity =>
-    let (creds, proj) ← Auth.Other.loadAndEnsureFreshAntigravity session
+    let (creds, proj) ← Auth.Other.loadAndEnsureFreshAntigravity session cfg.onTokenRefreshed
     return .antigravityOAuth creds proj
   | .grokBuild =>
     let creds ← Auth.Other.loadAndEnsureFreshGrok session
@@ -105,13 +177,13 @@ def resolveAuth (cfg : ModelConfig) (session : Option Session := none) :
     | .oauth requestedAccount =>
       match cfg.provider, cfg.model with
       | .direct, .openai _ =>
-        let creds ← Auth.OpenAI.loadAndEnsureFresh requestedAccount session
+        let creds ← Auth.OpenAI.loadAndEnsureFresh requestedAccount session cfg.onTokenRefreshed
         return .openaiOAuth creds
       | .direct, .claude _ =>
-        let creds ← Auth.Claude.loadAndEnsureFresh requestedAccount session
+        let creds ← Auth.Claude.loadAndEnsureFresh requestedAccount session cfg.onTokenRefreshed
         return .claudeOAuth creds
       | .direct, .gemini _ =>
-        let (creds, proj) ← Auth.Other.loadAndEnsureFreshGemini session
+        let (creds, proj) ← Auth.Other.loadAndEnsureFreshGemini session cfg.onTokenRefreshed
         return .geminiOAuth creds proj
       | .direct, .grok _ =>
         let creds ← Auth.Other.loadAndEnsureFreshGrok session
@@ -126,13 +198,13 @@ def resolveAuth (cfg : ModelConfig) (session : Option Session := none) :
       -- If no API key is configured, automatically try local subscription OAuth for `.direct`
       match cfg.provider, cfg.model with
       | .direct, .openai _ =>
-        let creds ← Auth.OpenAI.loadAndEnsureFresh none session
+        let creds ← Auth.OpenAI.loadAndEnsureFresh none session cfg.onTokenRefreshed
         return .openaiOAuth creds
       | .direct, .claude _ =>
-        let creds ← Auth.Claude.loadAndEnsureFresh none session
+        let creds ← Auth.Claude.loadAndEnsureFresh none session cfg.onTokenRefreshed
         return .claudeOAuth creds
       | .direct, .gemini _ =>
-        let (creds, proj) ← Auth.Other.loadAndEnsureFreshGemini session
+        let (creds, proj) ← Auth.Other.loadAndEnsureFreshGemini session cfg.onTokenRefreshed
         return .geminiOAuth creds proj
       | .direct, .grok _ =>
         let creds ← Auth.Other.loadAndEnsureFreshGrok session
@@ -173,10 +245,23 @@ private def extractErrorBodyMessage (rawBody : String) : (String × Option Strin
     else
       (rawBody, none)
 
-private def parseRetryAfterMs (resp : LeanHttp.Response) : Option Nat := do
-  let val ← resp.header? headerName!"retry-after"
-  let secs ← val.trimAscii.toString.toNat?
-  some (secs * 1000)
+private def parseRetryAfterMs (resp : LeanHttp.Response) (rawBody : String) : Option Nat :=
+  let fromHeader : Option Nat := do
+    let val ← resp.header? headerName!"retry-after"
+    let secs ← val.trimAscii.toString.toNat?
+    some (secs * 1000)
+  let fromBody : Option Nat := do
+    let j ← (Json.parse rawBody).toOption
+    let errObj := (j.getObjVal? "error").toOption.getD j
+    if let .ok ms := errObj.getObjValAs? Nat "retry_after_ms" then
+      some ms
+    else if let .ok secs := errObj.getObjValAs? Nat "resets_in_seconds" then
+      some (secs * 1000)
+    else if let .ok secs := errObj.getObjValAs? Nat "retry_after" then
+      some (secs * 1000)
+    else
+      none
+  fromHeader.or fromBody
 
 /-- Map a non-2xx `LeanHttp.Response` to a typed `LLMError`. -/
 def fromHttpStatus (resp : LeanHttp.Response) : LLMError :=
@@ -187,13 +272,13 @@ def fromHttpStatus (resp : LeanHttp.Response) : LLMError :=
   | 401 => .auth .invalidApiKey msg
   | 403 => .auth .insufficientPermissions msg
   | 429 =>
-    let retryMs := parseRetryAfterMs resp
+    let retryMs := parseRetryAfterMs resp rawBody
     let isQuota := errCode.any fun c =>
       c == "insufficient_quota" || c == "quota_exceeded"
     let isTpm := errCode.any fun c =>
       c == "tokens" || c == "rate_limit_exceeded_tokens"
     let kind :=
-      if isQuota then .quotaExceeded
+      if isQuota && retryMs.isNone then .quotaExceeded
       else if isTpm then .tokensPerMinute retryMs
       else .requestsPerMinute retryMs
     .rateLimit kind msg
@@ -307,8 +392,17 @@ def resolveEndpointUrl (cfg : ModelConfig) : String :=
 
 /-- Construct the endpoint URL taking into account the resolved `ResolvedAuth` (including key-prefix routing for MiniMax & Kimi). -/
 def resolveEndpointUrlWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) : String :=
-  if cfg.baseUrl.isSome then
-    resolveEndpointUrl cfg
+  let cfgWithWire := { cfg with wireApi := cfg.effectiveWireApiForAuth auth }
+  if let some base := cfg.baseUrl then
+    let trimmed := if base.endsWith "/" then (base.dropEnd 1).toString else base
+    match auth with
+    | .geminiOAuth _ _ | .antigravityOAuth _ _ =>
+      if trimmed.endsWith "/v1internal" then s!"{trimmed}:generateContent"
+      else resolveEndpointUrl cfgWithWire
+    | .claudeOAuth _ =>
+      s!"{trimmed}/v1/messages?beta=true"
+    | _ =>
+      resolveEndpointUrl cfgWithWire
   else
     match auth with
     | .openaiOAuth _        => Auth.OpenAI.chatGptResponsesUrl
@@ -352,7 +446,7 @@ def buildHttpRequest (cfg : ModelConfig) (apiKey : String) (payload : Json) : Ex
   let mut req := (Request.post target)
     |>.json payload
     |>.header headerName!"Accept" headerValue!"application/json"
-    |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+    |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
 
   if needsCodingAgentHeaders cfg url then
     req := req
@@ -405,7 +499,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.json payload
       |>.bearer tok
       |>.header headerName!"Accept" headerValue!"application/json"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
   | .openaiOAuth creds =>
     let url := resolveEndpointUrlWithAuth cfg auth
     let target ← parseTarget url
@@ -414,7 +508,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.bearer creds.accessToken
       |>.header headerName!"Accept" headerValue!"text/event-stream"
       |>.header headerName!"originator" headerValue!"codex_cli_rs"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
     if let some accountId := creds.accountId then
       if !accountId.isEmpty then
         req ← setHeaderOrThrow req headerName!"chatgpt-account-id" accountId
@@ -429,7 +523,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.header headerName!"anthropic-version" headerValue!"2023-06-01"
       |>.header headerName!"x-app" headerValue!"cli"
       |>.header headerName!"anthropic-dangerous-direct-browser-access" headerValue!"true"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
     req ← setHeaderOrThrow req headerName!"User-Agent" Auth.Claude.claudeCliUserAgent
     req ← setHeaderOrThrow req headerName!"anthropic-beta" Auth.Claude.oauthBetaHeaders
     return req
@@ -440,7 +534,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.json payload
       |>.bearer creds.accessToken
       |>.header headerName!"Accept" headerValue!"application/json"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
   | .antigravityOAuth creds _ =>
     let url := resolveEndpointUrlWithAuth cfg auth
     let target ← parseTarget url
@@ -449,7 +543,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.bearer creds.accessToken
       |>.header headerName!"Accept" headerValue!"application/json"
       |>.header headerName!"x-goog-api-client" headerValue!"google-cloud-sdk vscode_cloudshelleditor/0.1"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
     req ← setHeaderOrThrow req headerName!"User-Agent" "antigravity/1.18.3 darwin/arm64"
     req ← setHeaderOrThrow req headerName!"client-metadata" "{\"ideType\":\"ANTIGRAVITY\",\"platform\":\"PLATFORM_UNSPECIFIED\",\"pluginType\":\"GEMINI\"}"
     return req
@@ -464,7 +558,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.header headerName!"Editor-Version" headerValue!"vscode/1.100.0"
       |>.header headerName!"Editor-Plugin-Version" headerValue!"copilot-chat/0.27.0"
       |>.header headerName!"Copilot-Integration-Id" headerValue!"vscode-chat"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
   | .grokOAuth creds =>
     let url := resolveEndpointUrlWithAuth cfg auth
     let target ← parseTarget url
@@ -477,7 +571,7 @@ def buildHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload 
       |>.header headerName!"x-grok-client-version" headerValue!"1.0.41"
       |>.header headerName!"x-grok-client-identifier" headerValue!"grok-shell"
       |>.header headerName!"x-grok-client-surface" headerValue!"cli"
-      |>.withTimeouts { connect := .ofNat 15000, total := .ofNat 120000 }
+      |>.withTimeouts { connect := .ofNat 30000, total := .ofNat 600000 }
 
 /-- Build a streaming `LeanHttp.Request` (for SSE) from a `ModelConfig`, `ResolvedAuth`, and encoded JSON body. -/
 def buildStreamHttpRequestWithAuth (cfg : ModelConfig) (auth : ResolvedAuth) (payload : Json) :

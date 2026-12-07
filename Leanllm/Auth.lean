@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Std.Sync.Mutex
 import LeanHttp
 import Leanllm.Error
 
@@ -30,6 +31,21 @@ inductive CredentialSource where
   | opencodeFile     (path : System.FilePath) (providerKey : String)
   deriving Repr, BEq, Inhabited
 
+/-- Return the backing file path on disk for file-backed credential sources, if any. -/
+def CredentialSource.filePath? : CredentialSource → Option System.FilePath
+  | .codexCliFile path       => some path
+  | .jcodeOpenAiFile path _  => some path
+  | .claudeCodeFile path     => some path
+  | .claudeCodeKeychain      => none
+  | .claudeCodeEnv           => none
+  | .jcodeClaudeFile path _  => some path
+  | .geminiCliFile path      => some path
+  | .jcodeGeminiFile path    => some path
+  | .antigravityFile path    => some path
+  | .copilotHostsFile path   => some path
+  | .grokAuthFile path       => some path
+  | .opencodeFile path _     => some path
+
 /-- Normalized OAuth token bundle for a subscription login. -/
 structure OAuthCredentials where
   accessToken      : String
@@ -56,6 +72,19 @@ inductive ResolvedAuth where
   | grokOAuth       (creds : OAuthCredentials)
   | bearer          (token : String)
   deriving Repr, BEq, Inhabited
+
+/-- Optional hook invoked whenever an OAuth credential is refreshed/rotated. -/
+abbrev TokenRefreshCallback := ResolvedAuth → IO Unit
+
+/-- Optional OAuth token-endpoint URL overrides (used by loopback test harnesses and proxies). -/
+structure OAuthEndpointOverrides where
+  openaiTokenUrl  : Option String := none
+  claudeTokenUrl  : Option String := none
+  googleTokenUrl  : Option String := none
+  copilotTokenUrl : Option String := none
+  deriving Repr, BEq, Inhabited
+
+initialize oauthEndpointOverrides : Std.Mutex OAuthEndpointOverrides ← Std.Mutex.new {}
 
 /-- Whether an `OAuthCredentials` bundle is expired or within `skewMs` of expiring. -/
 def OAuthCredentials.needsRefresh (creds : OAuthCredentials) (currentMs : Int) (skewMs : Int := 60000) : Bool :=
@@ -93,12 +122,32 @@ def readJsonFile? (path : System.FilePath) : IO (Option Json) := do
   catch _ =>
     return none
 
-/-- Write a JSON value to a file atomically (via a temporary sibling file). -/
+/-- Acquire an exclusive cross-process POSIX `flock` on `lockPath`, returning the open fd. -/
+@[extern "leanllm_flock_acquire"]
+opaque flockAcquire (lockPath : @& String) : IO UInt32
+
+/-- Release and close a file descriptor previously returned by `flockAcquire`. -/
+@[extern "leanllm_flock_release"]
+opaque flockRelease (fd : UInt32) : IO Unit
+
+/-- Execute `act` while holding an exclusive cross-process POSIX `flock` on `<path>.lock`. -/
+def withFileLock (path : System.FilePath) (act : IO α) : IO α := do
+  if let some parent := path.parent then
+    try IO.FS.createDirAll parent catch _ => pure ()
+  let lockPath := s!"{path}.lock"
+  let fd ← flockAcquire lockPath
+  try
+    act
+  finally
+    flockRelease fd
+
+/-- Write a JSON value to a file atomically (via a unique temporary sibling file). -/
 def writeJsonFileAtomic (path : System.FilePath) (j : Json) : IO Unit := do
   try
     if let some parent := path.parent then
       IO.FS.createDirAll parent
-    let tmpPath : System.FilePath := ⟨s!"{path}.tmp"⟩
+    let nonce ← IO.monoNanosNow
+    let tmpPath : System.FilePath := ⟨s!"{path}.{nonce}.tmp"⟩
     IO.FS.writeFile tmpPath (j.pretty ++ "\n")
     IO.FS.rename tmpPath path
   catch _ =>

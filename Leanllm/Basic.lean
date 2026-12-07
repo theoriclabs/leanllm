@@ -86,14 +86,19 @@ private def callOpenAIOAuthSse (cfg : ModelConfig) (req : LeanHttp.Request)
     usage      := none
   }
 
-/-- Execute a single LLM call using `LeanHttp` (with an optional reusable `LeanHttp.Session`). -/
+/-- Execute a single LLM call using `LeanHttp` (with an optional reusable `LeanHttp.Session`
+    and optional caller-supplied `ResolvedAuth` for multi-tenant / pooled subscription daemons). -/
 def callWithSession (cfg : ModelConfig) (messages : List Message)
-    (session : Option LeanHttp.Session := none) : ExceptT LLMError IO LLMResponse := do
+    (session : Option LeanHttp.Session := none)
+    (resolvedAuth : Option ResolvedAuth := none) : ExceptT LLMError IO LLMResponse := do
   if !cfg.provider.supportsModel cfg.model then
     throw (.invalidRequest
       (.unsupportedFeature s!"Provider {repr cfg.provider} does not support model {cfg.model}")
       "Unsupported model for provider")
-  let auth ← Transport.resolveAuth cfg session
+  -- Hosted callers supply tenant/pool-scoped credentials explicitly; never discover host credentials.
+  let auth ← match resolvedAuth with
+    | some auth => Transport.ensureFreshAuth cfg auth session
+    | none      => Transport.resolveAuth cfg session
   let payload ← match Codec.encodeRequestWithAuth cfg messages (some auth) with
     | .ok j      => pure j
     | .error err => throw err
@@ -115,15 +120,19 @@ def call (cfg : ModelConfig) (messages : List Message) : ExceptT LLMError IO LLM
   callWithSession cfg messages none
 
 /-- Stream an LLM completion over SSE using `LeanHttp.Sse`, invoking `onDelta` for each text chunk
-    and returning the concatenated response text. -/
+    and returning the concatenated response text. Accepts optional `resolvedAuth` matching `callWithSession`. -/
 def callStreamWithSession (cfg : ModelConfig) (messages : List Message)
     (onDelta : String → IO Unit)
-    (session : Option LeanHttp.Session := none) : ExceptT LLMError IO String := do
+    (session : Option LeanHttp.Session := none)
+    (resolvedAuth : Option ResolvedAuth := none) : ExceptT LLMError IO String := do
   if !cfg.provider.supportsModel cfg.model then
     throw (.invalidRequest
       (.unsupportedFeature s!"Provider {repr cfg.provider} does not support model {cfg.model}")
       "Unsupported model for provider")
-  let auth ← Transport.resolveAuth cfg session
+  -- Hosted callers supply tenant/pool-scoped credentials explicitly; never discover host credentials.
+  let auth ← match resolvedAuth with
+    | some auth => Transport.ensureFreshAuth cfg auth session
+    | none      => Transport.resolveAuth cfg session
   let payload ← match Codec.encodeStreamRequestWithAuth cfg messages (some auth) with
     | .ok j      => pure j
     | .error err => throw err

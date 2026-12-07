@@ -21,7 +21,7 @@ def encodings : List (String × String) := [
   ,("gemini",
     "{\"contents\":[{\"parts\":[{\"text\":\"Who wrote the Analytical Engine notes?\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":64},\"systemInstruction\":{\"parts\":[{\"text\":\"Be terse.\"}],\"role\":\"user\"}}")
   ,("gemini-code-assist",
-    "{\"model\":\"gemini-3.5-flash\",\"project\":\"proj-1\",\"request\":{\"contents\":[{\"parts\":[{\"text\":\"Who wrote the Analytical Engine notes?\"}],\"role\":\"user\"}],\"systemInstruction\":{\"parts\":[{\"text\":\"Be terse.\"}],\"role\":\"user\"}},\"user_prompt_id\":\"leanllm-turn\"}")
+    "{\"model\":\"gemini-3.5-flash\",\"project\":\"proj-1\",\"request\":{\"contents\":[{\"parts\":[{\"text\":\"Who wrote the Analytical Engine notes?\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":64},\"systemInstruction\":{\"parts\":[{\"text\":\"Be terse.\"}],\"role\":\"user\"}},\"user_prompt_id\":\"leanllm-turn\"}")
 ]
 
 end LeanllmTests.Golden

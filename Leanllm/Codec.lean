@@ -579,7 +579,7 @@ def encodeGeminiGenerate (cfg : ModelConfig) (messages : List Message)
     optField "topP" cfg.topP ++
     listField "stopSequences" cfg.stop
   let genCfg :=
-    if genCfgFields.isEmpty || codeAssistProject.isSome then []
+    if genCfgFields.isEmpty then []
     else [("generationConfig", Json.mkObj genCfgFields)]
   let baseReq := Json.mkObj (sysField ++ [("contents", toJson contents)] ++ toolsField ++ genCfg)
   match codeAssistProject with

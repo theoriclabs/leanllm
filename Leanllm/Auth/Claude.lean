@@ -7,6 +7,7 @@ namespace Leanllm.Auth.Claude
 open Lean LeanHttp Std.Http
 
 def tokenUrl : String := "https://platform.claude.com/v1/oauth/token"
+def defaultClientId : String := "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 def oauthMessagesUrl : String := "https://api.anthropic.com/v1/messages?beta=true"
 def refreshScopes : String := "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
 def claudeCliUserAgent : String := "claude-cli/2.1.280 (external, sdk-cli)"
@@ -74,14 +75,49 @@ private def parseClaudeOAuthObj (j : Json) (source : CredentialSource) : Option 
     source := some source
   }
 
-/-- Resolve the Claude OAuth `client_id` from `creds` or environment variables. -/
+/-- Resolve the Claude OAuth `client_id` from `creds`, environment variables, or Claude Code's public client ID. -/
 def resolveClientId (creds : OAuthCredentials) : ExceptT LLMError IO String := do
   if let some cid := creds.clientId then
     if !cid.isEmpty then return cid
   if let some envCid ← liftM (Auth.firstEnvVar? ["LEANLLM_CLAUDE_CLIENT_ID", "CLAUDE_OAUTH_CLIENT_ID"]) then
     return envCid
-  throw (.auth .missingApiKey
-    "Claude OAuth token is expired and no client_id is configured; set LEANLLM_CLAUDE_CLIENT_ID")
+  return defaultClientId
+
+private def parseJcodeFileAt (path : System.FilePath) (requestedAccount : Option String := none) :
+    IO (Option OAuthCredentials) := do
+  let some root ← Auth.readJsonFile? path | return none
+  let some accounts := (root.getObjValAs? (Array Json) "anthropic_accounts").toOption | return none
+  if accounts.isEmpty then return none
+  let activeLabel := requestedAccount.or (getStr? root "active_anthropic_account")
+  let chosen := match activeLabel with
+    | some label => accounts.find? (fun a => getStr? a "label" == some label) |>.or accounts[0]?
+    | none       => accounts[0]?
+  let some acc := chosen | return none
+  let label := (getStr? acc "label").getD "claude-1"
+  return parseClaudeOAuthObj acc (.jcodeClaudeFile path label)
+
+private def parseClaudeCodeFileAt (path : System.FilePath) : IO (Option OAuthCredentials) := do
+  let some root ← Auth.readJsonFile? path | return none
+  return parseClaudeOAuthObj root (.claudeCodeFile path)
+
+private def parseOpenCodeFileAt (path : System.FilePath) (preferredKey : Option String := none) :
+    IO (Option OAuthCredentials) := do
+  let some root ← Auth.readJsonFile? path | return none
+  let keys := match preferredKey with
+    | some k => [k]
+    | none   => ["anthropic", "claude"]
+  for key in keys do
+    if let .ok entry := root.getObjVal? key then
+      if let some creds := parseClaudeOAuthObj entry (.opencodeFile path key) then
+        return some creds
+  return none
+
+/-- Reload Claude OAuth credentials from a known `CredentialSource`. -/
+def loadFromSource? : CredentialSource → IO (Option OAuthCredentials)
+  | .jcodeClaudeFile path l => parseJcodeFileAt path (some l)
+  | .claudeCodeFile path    => parseClaudeCodeFileAt path
+  | .opencodeFile path key  => parseOpenCodeFileAt path (some key)
+  | _                       => pure none
 
 /-- Load Claude OAuth credentials from `$CLAUDE_CODE_OAUTH_TOKEN`. -/
 def loadFromEnv : IO (Option OAuthCredentials) := do
@@ -97,22 +133,12 @@ def loadFromEnv : IO (Option OAuthCredentials) := do
 /-- Load Claude OAuth credentials from `~/.jcode/auth.json`. -/
 def loadFromJcodeFile (requestedAccount : Option String := none) : IO (Option OAuthCredentials) := do
   let some path ← Auth.userHomePath ".jcode/auth.json" | return none
-  let some root ← Auth.readJsonFile? path | return none
-  let some accounts := (root.getObjValAs? (Array Json) "anthropic_accounts").toOption | return none
-  if accounts.isEmpty then return none
-  let activeLabel := requestedAccount.or (getStr? root "active_anthropic_account")
-  let chosen := match activeLabel with
-    | some label => accounts.find? (fun a => getStr? a "label" == some label) |>.or accounts[0]?
-    | none       => accounts[0]?
-  let some acc := chosen | return none
-  let label := (getStr? acc "label").getD "claude-1"
-  return parseClaudeOAuthObj acc (.jcodeClaudeFile path label)
+  parseJcodeFileAt path requestedAccount
 
 /-- Load Claude OAuth credentials from `~/.claude/.credentials.json`. -/
 def loadFromClaudeCodeFile : IO (Option OAuthCredentials) := do
   let some path ← Auth.userHomePath ".claude/.credentials.json" | return none
-  let some root ← Auth.readJsonFile? path | return none
-  return parseClaudeOAuthObj root (.claudeCodeFile path)
+  parseClaudeCodeFileAt path
 
 /-- Load Claude OAuth credentials from macOS Keychain (`Claude Code-credentials`). -/
 def loadFromKeychain : IO (Option OAuthCredentials) := do
@@ -132,42 +158,58 @@ def loadFromKeychain : IO (Option OAuthCredentials) := do
 /-- Load Claude OAuth credentials from `~/.local/share/opencode/auth.json`. -/
 def loadFromOpenCodeFile : IO (Option OAuthCredentials) := do
   let some path ← Auth.userHomePath ".local/share/opencode/auth.json" | return none
-  let some root ← Auth.readJsonFile? path | return none
-  for key in ["anthropic", "claude"] do
-    if let .ok entry := root.getObjVal? key then
-      if let some creds := parseClaudeOAuthObj entry (.opencodeFile path key) then
-        return some creds
-  return none
+  parseOpenCodeFileAt path none
 
 /-- Persist rotated Claude OAuth tokens back to the source file on disk. -/
 def saveRefreshedCredentials (creds : OAuthCredentials) : IO Unit := do
   match creds.source with
   | some (.jcodeClaudeFile path label) =>
-    if let some root ← Auth.readJsonFile? path then
-      if let some accounts := (root.getObjValAs? (Array Json) "anthropic_accounts").toOption then
-        let updatedAccounts := accounts.map fun acc =>
-          if getStr? acc "label" == some label then
-            let acc := acc.setObjVal! "access" (toJson creds.accessToken)
-            let acc := if creds.refreshToken.isEmpty then acc else acc.setObjVal! "refresh" (toJson creds.refreshToken)
-            let acc := match creds.expiresAtMs with
-              | some exp => acc.setObjVal! "expires" (toJson exp)
-              | none     => acc
-            acc
-          else acc
-        Auth.writeJsonFileAtomic path (root.setObjVal! "anthropic_accounts" (toJson updatedAccounts))
+    let root := (← Auth.readJsonFile? path).getD (Json.mkObj [])
+    if let some accounts := (root.getObjValAs? (Array Json) "anthropic_accounts").toOption then
+      let updatedAccounts := accounts.map fun acc =>
+        if getStr? acc "label" == some label then
+          let acc := acc.setObjVal! "access" (toJson creds.accessToken)
+          let acc := if creds.refreshToken.isEmpty then acc else acc.setObjVal! "refresh" (toJson creds.refreshToken)
+          let acc := match creds.expiresAtMs with
+            | some exp => acc.setObjVal! "expires" (toJson exp)
+            | none     => acc
+          acc
+        else acc
+      Auth.writeJsonFileAtomic path (root.setObjVal! "anthropic_accounts" (toJson updatedAccounts))
   | some (.claudeCodeFile path) =>
-    if let some root ← Auth.readJsonFile? path then
-      let inner := (root.getObjVal? "claudeAiOauth").toOption.getD (Json.mkObj [])
-      let inner := inner.setObjVal! "accessToken" (toJson creds.accessToken)
-      let inner := if creds.refreshToken.isEmpty then inner else inner.setObjVal! "refreshToken" (toJson creds.refreshToken)
-      let inner := match creds.expiresAtMs with
-        | some exp => inner.setObjVal! "expiresAt" (toJson exp)
-        | none     => inner
-      Auth.writeJsonFileAtomic path (root.setObjVal! "claudeAiOauth" inner)
+    let root := (← Auth.readJsonFile? path).getD (Json.mkObj [])
+    let inner := (root.getObjVal? "claudeAiOauth").toOption.getD (Json.mkObj [])
+    let inner := inner.setObjVal! "accessToken" (toJson creds.accessToken)
+    let inner := if creds.refreshToken.isEmpty then inner else inner.setObjVal! "refreshToken" (toJson creds.refreshToken)
+    let inner := match creds.expiresAtMs with
+      | some exp => inner.setObjVal! "expiresAt" (toJson exp)
+      | none     => inner
+    let inner := if creds.scopes.isEmpty then inner else inner.setObjVal! "scopes" (toJson creds.scopes)
+    Auth.writeJsonFileAtomic path (root.setObjVal! "claudeAiOauth" inner)
+  | some (.opencodeFile path key) =>
+    let root := (← Auth.readJsonFile? path).getD (Json.mkObj [])
+    let entry := (root.getObjVal? key).toOption.getD (Json.mkObj [])
+    let entry := entry.setObjVal! "access" (toJson creds.accessToken)
+    let entry := if creds.refreshToken.isEmpty then entry else entry.setObjVal! "refresh" (toJson creds.refreshToken)
+    let entry := match creds.expiresAtMs with
+      | some exp => entry.setObjVal! "expires" (toJson exp)
+      | none     => entry
+    Auth.writeJsonFileAtomic path (root.setObjVal! key entry)
   | _ => pure ()
 
-private def sendRefreshRequest (clientId refreshToken : String) (scope : Option String) (session : Option Session) :
-    IO (Outcome Json) := do
+private def effectiveTokenUrl (override : Option String := none) : IO String := do
+  if let some u := override then
+    if !u.isEmpty then return u
+  if let some ov ← oauthEndpointOverrides.atomically (return (← get).claudeTokenUrl) then
+    if !ov.isEmpty then return ov
+  if let some envU ← Auth.firstEnvVar? ["LEANLLM_CLAUDE_TOKEN_URL"] then
+    return envU
+  return tokenUrl
+
+private def sendRefreshRequest (url clientId refreshToken : String) (scope : Option String)
+    (session : Option Session) : ExceptT LLMError IO (Outcome Json) := do
+  let some uri := URI.parse? url
+    | throw (.invalidRequest (.malformedParameters url) "Invalid Claude token URL")
   let fields : List (String × Json) :=
     [("grant_type", toJson "refresh_token"),
      ("refresh_token", toJson refreshToken),
@@ -175,26 +217,26 @@ private def sendRefreshRequest (clientId refreshToken : String) (scope : Option 
     match scope with
     | some s => [("scope", toJson s)]
     | none   => []
-  let req := (Request.post uri!"https://platform.claude.com/v1/oauth/token")
+  let req := (Request.post (.absolute uri))
     |>.json (Json.mkObj fields)
     |>.header headerName!"Accept" headerValue!"application/json"
     |>.withTimeouts { connect := .ofNat 10000, total := .ofNat 20000 }
-  match session with
-  | some s => s.requestAs req
-  | none   => LeanHttp.requestAs req
+  liftM <| match session with
+    | some s => s.requestAs req
+    | none   => LeanHttp.requestAs req
 
-/-- Refresh a Claude OAuth token bundle via `https://platform.claude.com/v1/oauth/token`. -/
-def refreshCredentials (creds : OAuthCredentials) (session : Option Session := none) :
-    ExceptT LLMError IO OAuthCredentials := do
+private def refreshCredentialsUnlocked (creds : OAuthCredentials) (session : Option Session)
+    (tokenUrlOverride : Option String) : ExceptT LLMError IO OAuthCredentials := do
   if creds.refreshToken.isEmpty then
     throw (.auth .invalidApiKey "Claude OAuth token is expired and has no refresh_token")
   let clientId ← resolveClientId creds
-  let firstOutcome ← liftM <| sendRefreshRequest clientId creds.refreshToken (some refreshScopes) session
+  let url ← liftM (effectiveTokenUrl tokenUrlOverride)
+  let firstOutcome ← sendRefreshRequest url clientId creds.refreshToken (some refreshScopes) session
   let outcome ← match firstOutcome with
     | .status resp =>
       let body := (String.fromUTF8? resp.body).getD ""
       if body.contains "invalid_scope" || body.contains "scope" then
-        liftM <| sendRefreshRequest clientId creds.refreshToken none session
+        sendRefreshRequest url clientId creds.refreshToken none session
       else
         pure firstOutcome
     | other => pure other
@@ -211,18 +253,49 @@ def refreshCredentials (creds : OAuthCredentials) (session : Option Session := n
       | throw (.parse (.unexpectedSchema "Claude token response with access_token" j) "Missing access_token")
     let newRefresh := (getStr? j "refresh_token").getD creds.refreshToken
     let expiresInSecs := (getInt? j "expires_in").getD 3600
+    let parsedScopes := parseScopes j "scope"
     let now ← liftM Auth.nowMs
     let refreshed : OAuthCredentials := {
       creds with
       accessToken  := newAccess
       refreshToken := newRefresh
       expiresAtMs  := some (now + expiresInSecs * 1000)
+      scopes       := if parsedScopes.isEmpty then creds.scopes else parsedScopes
     }
     liftM (saveRefreshedCredentials refreshed)
     return refreshed
 
+/-- Refresh a Claude OAuth token bundle via `https://platform.claude.com/v1/oauth/token`,
+    serializing file-backed updates with cross-process `flock` and invoking `onTokenRefreshed`. -/
+def refreshCredentials (creds : OAuthCredentials) (session : Option Session := none)
+    (onTokenRefreshed : Option TokenRefreshCallback := none)
+    (tokenUrlOverride : Option String := none) :
+    ExceptT LLMError IO OAuthCredentials := do
+  let (refreshed, didRotate) ← match creds.source, creds.source >>= CredentialSource.filePath? with
+    | some src, some path =>
+      let res ← liftM <| Auth.withFileLock path do
+        let now ← Auth.nowMs
+        if let some diskCreds ← loadFromSource? src then
+          if !diskCreds.needsRefresh now 300000 && diskCreds.accessToken != creds.accessToken then
+            return Except.ok (diskCreds, false)
+          let r ← ExceptT.run (refreshCredentialsUnlocked diskCreds session tokenUrlOverride)
+          return r.map (·, true)
+        let r ← ExceptT.run (refreshCredentialsUnlocked creds session tokenUrlOverride)
+        return r.map (·, true)
+      match res with
+      | .ok pair   => pure pair
+      | .error err => throw err
+    | _, _ =>
+      let r ← refreshCredentialsUnlocked creds session tokenUrlOverride
+      pure (r, true)
+  if didRotate then
+    if let some cb := onTokenRefreshed then
+      liftM (cb (.claudeOAuth refreshed))
+  return refreshed
+
 /-- Discover Claude subscription OAuth credentials from local stores and refresh if expiring within 5 minutes. -/
-def loadAndEnsureFresh (requestedAccount : Option String := none) (session : Option Session := none) :
+def loadAndEnsureFresh (requestedAccount : Option String := none) (session : Option Session := none)
+    (onTokenRefreshed : Option TokenRefreshCallback := none) :
     ExceptT LLMError IO OAuthCredentials := do
   let candidates ← liftM <| do
     let c0 ← if requestedAccount.isNone then loadFromEnv else pure none
@@ -238,6 +311,6 @@ def loadAndEnsureFresh (requestedAccount : Option String := none) (session : Opt
   | none =>
     let some first := candidates.head?
       | throw (.auth .missingApiKey "No Claude OAuth subscription credentials found in ~/.jcode/auth.json, ~/.claude/.credentials.json, or macOS Keychain")
-    refreshCredentials first session
+    refreshCredentials first session onTokenRefreshed
 
 end Leanllm.Auth.Claude
